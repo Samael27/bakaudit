@@ -1,0 +1,1168 @@
+#!/usr/bin/env bash
+# bakaudit — Backup Health Auditor for Self-Hosted Infrastructure
+# Discovers databases, checks backup freshness, performs backups, reports health
+# Zero dependencies: bash + docker + coreutils
+# Author: Tabris (nightshift build)
+# License: MIT
+
+set -euo pipefail
+
+VERSION="1.0.0"
+PROGRAM="bakaudit"
+
+# ──────────────────────────────────────────
+# Configuration
+# ──────────────────────────────────────────
+BACKUP_DIR="${BAKAUDIT_BACKUP_DIR:-/home/devuser/backups}"
+MAX_AGE_HOURS="${BAKAUDIT_MAX_AGE:-168}"  # 7 days default
+RETENTION_DAYS="${BAKAUDIT_RETENTION:-30}"  # Keep backups for 30 days
+FORMAT="terminal"  # terminal | markdown | json
+VERBOSE=false
+DRY_RUN=false
+FORCE=false
+
+# Colors (disabled if not a terminal)
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'
+    BLUE='\033[0;34m'
+    MAGENTA='\033[0;35m'
+    CYAN='\033[0;36m'
+    BOLD='\033[1m'
+    DIM='\033[2m'
+    NC='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' BOLD='' DIM='' NC=''
+fi
+
+# ──────────────────────────────────────────
+# Utility Functions
+# ──────────────────────────────────────────
+info()  { echo -e "${BLUE}ℹ${NC}  $*" >&2; }
+ok()    { echo -e "${GREEN}✓${NC}  $*" >&2; }
+warn()  { echo -e "${YELLOW}⚠${NC}  $*" >&2; }
+error() { echo -e "${RED}✗${NC}  $*" >&2; }
+debug() { $VERBOSE && echo -e "${DIM}   $*${NC}" >&2 || true; }
+
+human_size() {
+    local bytes=$1
+    if (( bytes >= 1073741824 )); then
+        echo "$(awk "BEGIN{printf \"%.1f\", $bytes/1073741824}")G"
+    elif (( bytes >= 1048576 )); then
+        echo "$(awk "BEGIN{printf \"%.1f\", $bytes/1048576}")M"
+    elif (( bytes >= 1024 )); then
+        echo "$(awk "BEGIN{printf \"%.1f\", $bytes/1024}")K"
+    else
+        echo "${bytes}B"
+    fi
+}
+
+human_duration() {
+    local hours=$1
+    if (( hours >= 720 )); then
+        echo "$((hours / 720)) months"
+    elif (( hours >= 168 )); then
+        echo "$((hours / 168)) weeks"
+    elif (( hours >= 24 )); then
+        echo "$((hours / 24)) days"
+    else
+        echo "${hours} hours"
+    fi
+}
+
+timestamp() { date '+%Y-%m-%d %H:%M:%S'; }
+epoch_now() { date '+%s'; }
+
+# ──────────────────────────────────────────
+# Discovery: Find all databases in Docker
+# ──────────────────────────────────────────
+declare -a DB_CONTAINERS=()
+declare -A DB_TYPES=()
+declare -A DB_NAMES=()
+declare -A DB_IMAGES=()
+declare -A DB_VOLUMES=()
+declare -A DB_SIZES=()
+declare -A DB_STATUS=()
+
+discover_databases() {
+    info "Discovering databases in Docker..."
+    
+    local containers
+    containers=$(docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || echo "")
+    
+    if [[ -z "$containers" ]]; then
+        warn "No Docker containers found or Docker not accessible"
+        return 1
+    fi
+    
+    while IFS='|' read -r name image status; do
+        local db_type=""
+        
+        # Identify database type from image
+        case "$image" in
+            *postgres*|*pgvector*)  db_type="postgres" ;;
+            *mysql*|*mariadb*)      db_type="mysql" ;;
+            *redis*)                db_type="redis" ;;
+            *mongo*)                db_type="mongo" ;;
+            *) continue ;;
+        esac
+        
+        DB_CONTAINERS+=("$name")
+        DB_TYPES["$name"]="$db_type"
+        DB_IMAGES["$name"]="$image"
+        DB_STATUS["$name"]="$status"
+        
+        # Try to find a friendly name
+        local friendly="$name"
+        # Coolify-style names: db-<project>-<id> → extract project
+        if [[ "$name" =~ ^db-(.+)-[0-9]+$ ]]; then
+            friendly="${BASH_REMATCH[1]}"
+        fi
+        DB_NAMES["$name"]="$friendly"
+        
+        # Get volume info
+        local vol_info
+        vol_info=$(docker inspect "$name" --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}:{{.Destination}} {{end}}{{end}}' 2>/dev/null || echo "")
+        DB_VOLUMES["$name"]="$vol_info"
+        
+        # Get container disk usage (approximate via docker system df)
+        local size
+        size=$(docker inspect "$name" --format '{{.SizeRw}}' 2>/dev/null || echo "0")
+        DB_SIZES["$name"]="${size:-0}"
+        
+        debug "Found: $name ($db_type) — $image"
+    done <<< "$containers"
+    
+    ok "Found ${#DB_CONTAINERS[@]} database containers"
+}
+
+# ──────────────────────────────────────────
+# Backup Discovery: Find existing backups
+# ──────────────────────────────────────────
+declare -A LAST_BACKUP_TIME=()
+declare -A LAST_BACKUP_SIZE=()
+declare -A LAST_BACKUP_FILE=()
+declare -A BACKUP_COUNT=()
+
+check_existing_backups() {
+    info "Checking existing backups in $BACKUP_DIR..."
+    
+    if [[ ! -d "$BACKUP_DIR" ]]; then
+        warn "Backup directory $BACKUP_DIR does not exist"
+        return 0
+    fi
+    
+    for name in "${DB_CONTAINERS[@]}"; do
+        local friendly="${DB_NAMES[$name]}"
+        local pattern="${BACKUP_DIR}/${friendly}*"
+        local alt_pattern="${BACKUP_DIR}/${name}*"
+        
+        local latest=""
+        local latest_time=0
+        local count=0
+        
+        # Search both patterns
+        for p in $pattern $alt_pattern; do
+            for f in $p; do
+                [[ -f "$f" ]] || continue
+                count=$((count + 1))
+                local mtime
+                mtime=$(stat -c '%Y' "$f" 2>/dev/null || echo "0")
+                if (( mtime > latest_time )); then
+                    latest_time=$mtime
+                    latest="$f"
+                fi
+            done
+        done
+        
+        if [[ -n "$latest" ]]; then
+            LAST_BACKUP_TIME["$name"]=$latest_time
+            LAST_BACKUP_SIZE["$name"]=$(stat -c '%s' "$latest" 2>/dev/null || echo "0")
+            LAST_BACKUP_FILE["$name"]="$latest"
+            BACKUP_COUNT["$name"]=$count
+        else
+            LAST_BACKUP_TIME["$name"]=0
+            LAST_BACKUP_SIZE["$name"]=0
+            LAST_BACKUP_FILE["$name"]=""
+            BACKUP_COUNT["$name"]=0
+        fi
+    done
+}
+
+# ──────────────────────────────────────────
+# Health Scoring
+# ──────────────────────────────────────────
+declare -A HEALTH_SCORE=()
+declare -A HEALTH_STATUS=()
+declare -A HEALTH_ISSUES=()
+
+assess_health() {
+    local now
+    now=$(epoch_now)
+    local max_age_seconds=$((MAX_AGE_HOURS * 3600))
+    
+    for name in "${DB_CONTAINERS[@]}"; do
+        local score=100
+        local issues=""
+        
+        local last_time=${LAST_BACKUP_TIME[$name]:-0}
+        local last_size=${LAST_BACKUP_SIZE[$name]:-0}
+        local count=${BACKUP_COUNT[$name]:-0}
+        
+        # No backups at all → critical
+        if (( last_time == 0 )); then
+            score=0
+            issues="NO BACKUP EXISTS"
+        else
+            # Check age
+            local age_seconds=$((now - last_time))
+            local age_hours=$((age_seconds / 3600))
+            
+            if (( age_hours > MAX_AGE_HOURS * 4 )); then
+                # More than 4x max age → very stale
+                score=$((score - 80))
+                issues="Backup is $(human_duration $age_hours) old (>$((MAX_AGE_HOURS * 4))h)"
+            elif (( age_hours > MAX_AGE_HOURS * 2 )); then
+                score=$((score - 50))
+                issues="Backup is $(human_duration $age_hours) old (>$((MAX_AGE_HOURS * 2))h)"
+            elif (( age_hours > MAX_AGE_HOURS )); then
+                score=$((score - 25))
+                issues="Backup is $(human_duration $age_hours) old (>${MAX_AGE_HOURS}h)"
+            fi
+            
+            # Check size (suspiciously small = probably empty/failed)
+            if (( last_size < 1024 )); then
+                score=$((score - 30))
+                issues="${issues:+$issues; }Backup file suspiciously small ($(human_size $last_size))"
+            fi
+            
+            # Single backup (no redundancy)
+            if (( count == 1 )); then
+                score=$((score - 10))
+                issues="${issues:+$issues; }Only 1 backup exists (no redundancy)"
+            fi
+        fi
+        
+        # Clamp score
+        (( score < 0 )) && score=0
+        
+        HEALTH_SCORE["$name"]=$score
+        HEALTH_ISSUES["$name"]="$issues"
+        
+        if (( score >= 80 )); then
+            HEALTH_STATUS["$name"]="HEALTHY"
+        elif (( score >= 50 )); then
+            HEALTH_STATUS["$name"]="WARNING"
+        elif (( score >= 20 )); then
+            HEALTH_STATUS["$name"]="CRITICAL"
+        else
+            HEALTH_STATUS["$name"]="DANGER"
+        fi
+    done
+}
+
+# ──────────────────────────────────────────
+# Backup Execution
+# ──────────────────────────────────────────
+backup_postgres() {
+    local container="$1"
+    local friendly="${DB_NAMES[$container]}"
+    local timestamp
+    timestamp=$(date '+%Y%m%d_%H%M%S')
+    local outfile="${BACKUP_DIR}/${friendly}_${timestamp}.sql.gz"
+    
+    # Discover user and database
+    local pg_user
+    pg_user=$(docker exec "$container" bash -c 'echo $POSTGRES_USER' 2>/dev/null || echo "")
+    [[ -z "$pg_user" ]] && pg_user="postgres"
+    
+    local pg_db
+    pg_db=$(docker exec "$container" bash -c 'echo $POSTGRES_DB' 2>/dev/null || echo "")
+    
+    if [[ -z "$pg_db" ]]; then
+        # Try to list databases and dump all
+        debug "No POSTGRES_DB set, dumping all databases"
+        if $DRY_RUN; then
+            info "[DRY RUN] Would run: docker exec $container pg_dumpall -U $pg_user | gzip > $outfile"
+            return 0
+        fi
+        
+        docker exec "$container" pg_dumpall -U "$pg_user" 2>/dev/null | gzip > "$outfile"
+    else
+        if $DRY_RUN; then
+            info "[DRY RUN] Would run: docker exec $container pg_dump -U $pg_user $pg_db | gzip > $outfile"
+            return 0
+        fi
+        
+        docker exec "$container" pg_dump -U "$pg_user" "$pg_db" 2>/dev/null | gzip > "$outfile"
+    fi
+    
+    if [[ -f "$outfile" ]] && (( $(stat -c '%s' "$outfile" 2>/dev/null || echo 0) > 100 )); then
+        local size
+        size=$(human_size "$(stat -c '%s' "$outfile")")
+        ok "Backed up ${BOLD}$friendly${NC} → $outfile ($size)"
+        return 0
+    else
+        error "Backup of $friendly failed or produced empty file"
+        [[ -f "$outfile" ]] && rm -f "$outfile"
+        return 1
+    fi
+}
+
+backup_mysql() {
+    local container="$1"
+    local friendly="${DB_NAMES[$container]}"
+    local timestamp
+    timestamp=$(date '+%Y%m%d_%H%M%S')
+    local outfile="${BACKUP_DIR}/${friendly}_${timestamp}.sql.gz"
+    
+    local mysql_user
+    mysql_user=$(docker exec "$container" bash -c 'echo $MYSQL_USER' 2>/dev/null || echo "root")
+    
+    local mysql_pass
+    mysql_pass=$(docker exec "$container" bash -c 'echo $MYSQL_ROOT_PASSWORD' 2>/dev/null || echo "")
+    [[ -z "$mysql_pass" ]] && mysql_pass=$(docker exec "$container" bash -c 'echo $MYSQL_PASSWORD' 2>/dev/null || echo "")
+    
+    local mysql_db
+    mysql_db=$(docker exec "$container" bash -c 'echo $MYSQL_DATABASE' 2>/dev/null || echo "")
+    
+    if $DRY_RUN; then
+        info "[DRY RUN] Would backup MySQL: $container → $outfile"
+        return 0
+    fi
+    
+    if [[ -n "$mysql_pass" ]]; then
+        if [[ -n "$mysql_db" ]]; then
+            docker exec "$container" mysqldump -u"$mysql_user" -p"$mysql_pass" "$mysql_db" 2>/dev/null | gzip > "$outfile"
+        else
+            docker exec "$container" mysqldump -u"$mysql_user" -p"$mysql_pass" --all-databases 2>/dev/null | gzip > "$outfile"
+        fi
+    else
+        error "Cannot determine MySQL password for $container"
+        return 1
+    fi
+    
+    if [[ -f "$outfile" ]] && (( $(stat -c '%s' "$outfile" 2>/dev/null || echo 0) > 100 )); then
+        local size
+        size=$(human_size "$(stat -c '%s' "$outfile")")
+        ok "Backed up ${BOLD}$friendly${NC} → $outfile ($size)"
+        return 0
+    else
+        error "Backup of $friendly failed"
+        [[ -f "$outfile" ]] && rm -f "$outfile"
+        return 1
+    fi
+}
+
+backup_redis() {
+    local container="$1"
+    local friendly="${DB_NAMES[$container]}"
+    local timestamp
+    timestamp=$(date '+%Y%m%d_%H%M%S')
+    local outfile="${BACKUP_DIR}/${friendly}_${timestamp}.rdb"
+    
+    if $DRY_RUN; then
+        info "[DRY RUN] Would backup Redis: $container → $outfile"
+        return 0
+    fi
+    
+    # Trigger BGSAVE and copy the dump file
+    docker exec "$container" redis-cli BGSAVE >/dev/null 2>&1
+    sleep 2
+    docker cp "$container:/data/dump.rdb" "$outfile" 2>/dev/null || {
+        # Try alternate path
+        docker cp "$container:/dump.rdb" "$outfile" 2>/dev/null || {
+            error "Cannot find Redis dump file in $container"
+            return 1
+        }
+    }
+    
+    if [[ -f "$outfile" ]] && (( $(stat -c '%s' "$outfile" 2>/dev/null || echo 0) > 10 )); then
+        local size
+        size=$(human_size "$(stat -c '%s' "$outfile")")
+        ok "Backed up ${BOLD}$friendly${NC} → $outfile ($size)"
+        return 0
+    else
+        error "Backup of $friendly failed"
+        [[ -f "$outfile" ]] && rm -f "$outfile"
+        return 1
+    fi
+}
+
+do_backup() {
+    local target="${1:-all}"
+    
+    mkdir -p "$BACKUP_DIR"
+    
+    discover_databases
+    
+    local success=0
+    local failed=0
+    local skipped=0
+    
+    echo ""
+    info "Starting backup run..."
+    echo ""
+    
+    for name in "${DB_CONTAINERS[@]}"; do
+        local db_type="${DB_TYPES[$name]}"
+        local friendly="${DB_NAMES[$name]}"
+        
+        # Filter by target if specified
+        if [[ "$target" != "all" && "$friendly" != "$target" && "$name" != "$target" ]]; then
+            continue
+        fi
+        
+        info "Backing up ${BOLD}$friendly${NC} (${db_type})..."
+        
+        case "$db_type" in
+            postgres)
+                if backup_postgres "$name"; then
+                    success=$((success + 1))
+                else
+                    failed=$((failed + 1))
+                fi
+                ;;
+            mysql)
+                if backup_mysql "$name"; then
+                    success=$((success + 1))
+                else
+                    failed=$((failed + 1))
+                fi
+                ;;
+            redis)
+                if backup_redis "$name"; then
+                    success=$((success + 1))
+                else
+                    failed=$((failed + 1))
+                fi
+                ;;
+            *)
+                warn "No backup strategy for $db_type ($friendly)"
+                skipped=$((skipped + 1))
+                ;;
+        esac
+    done
+    
+    echo ""
+    echo -e "${BOLD}Backup Summary${NC}"
+    echo "─────────────────────"
+    echo -e "  ${GREEN}Success:${NC}  $success"
+    [[ $failed -gt 0 ]]  && echo -e "  ${RED}Failed:${NC}   $failed"
+    [[ $skipped -gt 0 ]] && echo -e "  ${YELLOW}Skipped:${NC}  $skipped"
+    echo ""
+    
+    if (( failed > 0 )); then
+        return 1
+    fi
+}
+
+# ──────────────────────────────────────────
+# Cleanup: Remove old backups
+# ──────────────────────────────────────────
+do_cleanup() {
+    if [[ ! -d "$BACKUP_DIR" ]]; then
+        warn "No backup directory found"
+        return 0
+    fi
+    
+    info "Cleaning up backups older than ${RETENTION_DAYS} days..."
+    echo ""
+    
+    local count=0
+    local freed=0
+    
+    while IFS= read -r -d '' file; do
+        local size
+        size=$(stat -c '%s' "$file" 2>/dev/null || echo "0")
+        local age_days
+        age_days=$(( ($(epoch_now) - $(stat -c '%Y' "$file")) / 86400 ))
+        
+        if (( age_days > RETENTION_DAYS )); then
+            if $DRY_RUN; then
+                info "[DRY RUN] Would delete: $file (${age_days}d old, $(human_size "$size"))"
+            else
+                rm -f "$file"
+                ok "Deleted: $(basename "$file") (${age_days}d old, $(human_size "$size"))"
+            fi
+            count=$((count + 1))
+            freed=$((freed + size))
+        fi
+    done < <(find "$BACKUP_DIR" -type f \( -name "*.sql.gz" -o -name "*.rdb" -o -name "*.tar.gz" \) -print0 2>/dev/null)
+    
+    if (( count == 0 )); then
+        ok "No old backups to clean up"
+    else
+        echo ""
+        ok "Cleaned $count files, freed $(human_size $freed)"
+    fi
+}
+
+# ──────────────────────────────────────────
+# Audit Report
+# ──────────────────────────────────────────
+do_audit() {
+    discover_databases
+    check_existing_backups
+    assess_health
+    
+    local now
+    now=$(epoch_now)
+    local total_score=0
+    local total_count=${#DB_CONTAINERS[@]}
+    local critical_count=0
+    local danger_count=0
+    
+    case "$FORMAT" in
+        json) print_audit_json ;;
+        markdown) print_audit_markdown ;;
+        *) print_audit_terminal ;;
+    esac
+}
+
+print_audit_terminal() {
+    local now
+    now=$(epoch_now)
+    
+    echo ""
+    echo -e "${BOLD}╔══════════════════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}║          BACKUP HEALTH AUDIT REPORT             ║${NC}"
+    echo -e "${BOLD}╚══════════════════════════════════════════════════╝${NC}"
+    echo ""
+    echo -e "  ${DIM}Generated: $(timestamp)${NC}"
+    echo -e "  ${DIM}Server: $(hostname)${NC}"
+    echo -e "  ${DIM}Backup dir: $BACKUP_DIR${NC}"
+    echo -e "  ${DIM}Max age threshold: $(human_duration $MAX_AGE_HOURS)${NC}"
+    echo ""
+    
+    if (( ${#DB_CONTAINERS[@]} == 0 )); then
+        warn "No database containers found!"
+        return 0
+    fi
+    
+    local total_score=0
+    local danger_count=0
+    local critical_count=0
+    
+    for name in "${DB_CONTAINERS[@]}"; do
+        local score=${HEALTH_SCORE[$name]:-0}
+        local status=${HEALTH_STATUS[$name]:-UNKNOWN}
+        local db_type=${DB_TYPES[$name]:-unknown}
+        local friendly=${DB_NAMES[$name]:-$name}
+        local image=${DB_IMAGES[$name]:-unknown}
+        local issues=${HEALTH_ISSUES[$name]:-}
+        local last_time=${LAST_BACKUP_TIME[$name]:-0}
+        local last_size=${LAST_BACKUP_SIZE[$name]:-0}
+        local count=${BACKUP_COUNT[$name]:-0}
+        
+        total_score=$((total_score + score))
+        [[ "$status" == "DANGER" ]] && danger_count=$((danger_count + 1))
+        [[ "$status" == "CRITICAL" ]] && critical_count=$((critical_count + 1))
+        
+        # Status color
+        local status_color
+        case "$status" in
+            HEALTHY)  status_color="${GREEN}" ;;
+            WARNING)  status_color="${YELLOW}" ;;
+            CRITICAL) status_color="${RED}" ;;
+            DANGER)   status_color="${RED}${BOLD}" ;;
+            *)        status_color="${DIM}" ;;
+        esac
+        
+        # Score bar
+        local bar=""
+        local bar_len=$((score / 5))
+        local bar_empty=$((20 - bar_len))
+        for ((i=0; i<bar_len; i++)); do bar+="█"; done
+        for ((i=0; i<bar_empty; i++)); do bar+="░"; done
+        
+        echo -e "  ${BOLD}$friendly${NC} ${DIM}($db_type)${NC}"
+        echo -e "  ${status_color}[$status]${NC}  ${status_color}${bar}${NC}  ${score}/100"
+        echo -e "  ${DIM}Image: $image${NC}"
+        echo -e "  ${DIM}Container: $name${NC}"
+        
+        if (( last_time > 0 )); then
+            local age_hours=$(( ($(epoch_now) - last_time) / 3600 ))
+            echo -e "  Last backup: $(human_duration $age_hours) ago ($(human_size $last_size))"
+            echo -e "  ${DIM}File: ${LAST_BACKUP_FILE[$name]:-none}${NC}"
+            echo -e "  Backups on disk: $count"
+        else
+            echo -e "  ${RED}Last backup: NEVER${NC}"
+        fi
+        
+        if [[ -n "$issues" ]]; then
+            echo -e "  ${YELLOW}Issues: $issues${NC}"
+        fi
+        
+        # Volume info
+        local vols=${DB_VOLUMES[$name]:-}
+        if [[ -n "$vols" ]]; then
+            echo -e "  ${DIM}Volumes: $vols${NC}"
+        fi
+        
+        echo ""
+    done
+    
+    # Overall score
+    local total_count=${#DB_CONTAINERS[@]}
+    local avg_score=0
+    (( total_count > 0 )) && avg_score=$((total_score / total_count))
+    
+    echo -e "${BOLD}═══════════════════════════════════════════════════${NC}"
+    echo ""
+    
+    local grade grade_color
+    if (( avg_score >= 80 )); then
+        grade="A" grade_color="${GREEN}"
+    elif (( avg_score >= 60 )); then
+        grade="B" grade_color="${GREEN}"
+    elif (( avg_score >= 40 )); then
+        grade="C" grade_color="${YELLOW}"
+    elif (( avg_score >= 20 )); then
+        grade="D" grade_color="${RED}"
+    else
+        grade="F" grade_color="${RED}${BOLD}"
+    fi
+    
+    echo -e "  ${BOLD}Overall Backup Health:${NC} ${grade_color}${BOLD}${grade}${NC} (${avg_score}/100)"
+    echo -e "  Databases found: $total_count"
+    echo -e "  ${GREEN}Healthy:${NC}  $((total_count - danger_count - critical_count))"
+    (( critical_count > 0 )) && echo -e "  ${RED}Critical:${NC} $critical_count"
+    (( danger_count > 0 ))   && echo -e "  ${RED}${BOLD}Danger:${NC}   $danger_count"
+    
+    # Disk usage of backup dir
+    if [[ -d "$BACKUP_DIR" ]]; then
+        local backup_total
+        backup_total=$(du -sb "$BACKUP_DIR" 2>/dev/null | cut -f1 || echo "0")
+        local backup_files
+        backup_files=$(find "$BACKUP_DIR" -type f 2>/dev/null | wc -l)
+        echo ""
+        echo -e "  ${BOLD}Backup Storage:${NC} $(human_size "$backup_total") in $backup_files files"
+    fi
+    
+    echo ""
+    
+    # Recommendations
+    if (( danger_count > 0 || critical_count > 0 )); then
+        echo -e "  ${BOLD}${RED}⚠ RECOMMENDATIONS:${NC}"
+        echo -e "  ${YELLOW}→ Run '${PROGRAM} backup' to create backups for unprotected databases${NC}"
+        echo -e "  ${YELLOW}→ Run '${PROGRAM} schedule' to set up automatic daily backups${NC}"
+        echo ""
+    fi
+}
+
+print_audit_markdown() {
+    local now
+    now=$(epoch_now)
+    
+    echo "# Backup Health Audit Report"
+    echo ""
+    echo "- **Generated:** $(timestamp)"
+    echo "- **Server:** $(hostname)"
+    echo "- **Backup dir:** \`$BACKUP_DIR\`"
+    echo "- **Max age threshold:** $(human_duration $MAX_AGE_HOURS)"
+    echo ""
+    
+    if (( ${#DB_CONTAINERS[@]} == 0 )); then
+        echo "> ⚠️ No database containers found"
+        return 0
+    fi
+    
+    local total_score=0
+    local danger_count=0
+    local critical_count=0
+    
+    echo "## Database Details"
+    echo ""
+    
+    for name in "${DB_CONTAINERS[@]}"; do
+        local score=${HEALTH_SCORE[$name]:-0}
+        local status=${HEALTH_STATUS[$name]:-UNKNOWN}
+        local db_type=${DB_TYPES[$name]:-unknown}
+        local friendly=${DB_NAMES[$name]:-$name}
+        local issues=${HEALTH_ISSUES[$name]:-}
+        local last_time=${LAST_BACKUP_TIME[$name]:-0}
+        local last_size=${LAST_BACKUP_SIZE[$name]:-0}
+        local count=${BACKUP_COUNT[$name]:-0}
+        
+        total_score=$((total_score + score))
+        [[ "$status" == "DANGER" ]] && danger_count=$((danger_count + 1))
+        [[ "$status" == "CRITICAL" ]] && critical_count=$((critical_count + 1))
+        
+        local status_emoji
+        case "$status" in
+            HEALTHY)  status_emoji="🟢" ;;
+            WARNING)  status_emoji="🟡" ;;
+            CRITICAL) status_emoji="🟠" ;;
+            DANGER)   status_emoji="🔴" ;;
+            *)        status_emoji="⚪" ;;
+        esac
+        
+        echo "### ${status_emoji} ${friendly} (${db_type}) — ${score}/100"
+        echo ""
+        echo "- **Status:** ${status}"
+        echo "- **Container:** \`${name}\`"
+        
+        if (( last_time > 0 )); then
+            local age_hours=$(( (now - last_time) / 3600 ))
+            echo "- **Last backup:** $(human_duration $age_hours) ago ($(human_size $last_size))"
+            echo "- **Backups on disk:** $count"
+        else
+            echo "- **Last backup:** ❌ NEVER"
+        fi
+        
+        if [[ -n "$issues" ]]; then
+            echo "- **Issues:** $issues"
+        fi
+        echo ""
+    done
+    
+    local total_count=${#DB_CONTAINERS[@]}
+    local avg_score=0
+    (( total_count > 0 )) && avg_score=$((total_score / total_count))
+    
+    echo "## Summary"
+    echo ""
+    echo "- **Overall Score:** ${avg_score}/100"
+    echo "- **Databases:** $total_count"
+    echo "- **Needing attention:** $((danger_count + critical_count))"
+    echo ""
+}
+
+print_audit_json() {
+    local now
+    now=$(epoch_now)
+    
+    echo "{"
+    echo "  \"generated\": \"$(timestamp)\","
+    echo "  \"server\": \"$(hostname)\","
+    echo "  \"backup_dir\": \"$BACKUP_DIR\","
+    echo "  \"max_age_hours\": $MAX_AGE_HOURS,"
+    echo "  \"databases\": ["
+    
+    local first=true
+    local total_score=0
+    
+    for name in "${DB_CONTAINERS[@]}"; do
+        local score=${HEALTH_SCORE[$name]:-0}
+        total_score=$((total_score + score))
+        
+        $first || echo ","
+        first=false
+        
+        local last_time=${LAST_BACKUP_TIME[$name]:-0}
+        local age_hours=0
+        (( last_time > 0 )) && age_hours=$(( (now - last_time) / 3600 ))
+        
+        echo "    {"
+        echo "      \"container\": \"$name\","
+        echo "      \"name\": \"${DB_NAMES[$name]}\","
+        echo "      \"type\": \"${DB_TYPES[$name]}\","
+        echo "      \"image\": \"${DB_IMAGES[$name]}\","
+        echo "      \"score\": $score,"
+        echo "      \"status\": \"${HEALTH_STATUS[$name]}\","
+        echo "      \"last_backup_age_hours\": $age_hours,"
+        echo "      \"last_backup_size\": ${LAST_BACKUP_SIZE[$name]:-0},"
+        echo "      \"backup_count\": ${BACKUP_COUNT[$name]:-0},"
+        echo "      \"issues\": \"${HEALTH_ISSUES[$name]}\""
+        echo -n "    }"
+    done
+    
+    echo ""
+    echo "  ],"
+    
+    local total_count=${#DB_CONTAINERS[@]}
+    local avg_score=0
+    (( total_count > 0 )) && avg_score=$((total_score / total_count))
+    
+    echo "  \"summary\": {"
+    echo "    \"total_databases\": $total_count,"
+    echo "    \"average_score\": $avg_score"
+    echo "  }"
+    echo "}"
+}
+
+# ──────────────────────────────────────────
+# Volume Inspection
+# ──────────────────────────────────────────
+do_volumes() {
+    info "Analyzing Docker volume sizes..."
+    echo ""
+    
+    # Use docker system df -v for accurate sizes (du can't read overlay mounts without root)
+    local df_output
+    df_output=$(docker system df -v 2>/dev/null || echo "")
+    
+    if [[ -z "$df_output" ]]; then
+        warn "Cannot read Docker volume data"
+        return 0
+    fi
+    
+    # Parse volume section from docker system df -v
+    local in_volumes=false
+    local vol_data=()
+    
+    while IFS= read -r line; do
+        if [[ "$line" == "VOLUME NAME"* ]]; then
+            in_volumes=true
+            continue
+        fi
+        # Stop at next section (empty line or "Build cache")
+        if $in_volumes; then
+            [[ -z "$line" || "$line" == "Build cache"* || "$line" == "CACHE"* ]] && break
+            
+            # Parse: NAME  LINKS  SIZE
+            local vol size_str
+            vol=$(echo "$line" | awk '{print $1}')
+            size_str=$(echo "$line" | awk '{print $3}')
+            
+            [[ -z "$vol" ]] && continue
+            
+            # Convert size string to bytes for sorting
+            local size_bytes=0
+            if [[ "$size_str" == *GB ]]; then
+                size_bytes=$(awk "BEGIN{printf \"%d\", ${size_str%GB} * 1073741824}")
+            elif [[ "$size_str" == *MB ]]; then
+                size_bytes=$(awk "BEGIN{printf \"%d\", ${size_str%MB} * 1048576}")
+            elif [[ "$size_str" == *kB ]]; then
+                size_bytes=$(awk "BEGIN{printf \"%d\", ${size_str%kB} * 1024}")
+            elif [[ "$size_str" == *B ]]; then
+                size_bytes="${size_str%B}"
+            fi
+            
+            # Determine type
+            local vol_type="other"
+            case "$vol" in
+                *postgres*|*pgdata*|*pg-data*|*postgresql*) vol_type="postgres" ;;
+                *mysql*)   vol_type="mysql" ;;
+                *redis*)   vol_type="redis" ;;
+                *mongo*)   vol_type="mongo" ;;
+                *ollama*)  vol_type="ollama" ;;
+                *upload*)  vol_type="uploads" ;;
+                *whisper*) vol_type="whisper" ;;
+            esac
+            
+            vol_data+=("${size_bytes}|${vol}|${vol_type}|${size_str}")
+        fi
+    done <<< "$df_output"
+    
+    if (( ${#vol_data[@]} == 0 )); then
+        warn "No Docker volumes found"
+        return 0
+    fi
+    
+    # Sort by size (descending)
+    local sorted
+    sorted=$(printf '%s\n' "${vol_data[@]}" | sort -t'|' -k1 -rn)
+    
+    local total_size=0
+    
+    echo -e "  ${BOLD}Volume Name                                    Type        Size${NC}"
+    echo "  ─────────────────────────────────────────────────────────────────"
+    
+    while IFS='|' read -r size_bytes vol vol_type size_str; do
+        total_size=$((total_size + size_bytes))
+        
+        local type_color
+        case "$vol_type" in
+            postgres) type_color="${CYAN}" ;;
+            mysql)    type_color="${BLUE}" ;;
+            redis)    type_color="${RED}" ;;
+            ollama)   type_color="${MAGENTA}" ;;
+            uploads)  type_color="${YELLOW}" ;;
+            whisper)  type_color="${GREEN}" ;;
+            *)        type_color="${DIM}" ;;
+        esac
+        
+        # Highlight large volumes
+        local size_color=""
+        if (( size_bytes > 1073741824 )); then
+            size_color="${RED}${BOLD}"
+        elif (( size_bytes > 104857600 )); then
+            size_color="${YELLOW}"
+        fi
+        
+        printf "  %-46s ${type_color}%-10s${NC} ${size_color}%s${NC}\n" "$vol" "$vol_type" "$size_str"
+    done <<< "$sorted"
+    
+    echo ""
+    echo -e "  ${BOLD}Total volume data: $(human_size $total_size)${NC}"
+    echo ""
+}
+
+# ──────────────────────────────────────────
+# Schedule: Set up cron job
+# ──────────────────────────────────────────
+do_schedule() {
+    local schedule="${1:-daily}"
+    local cron_expr
+    
+    case "$schedule" in
+        daily)   cron_expr="0 3 * * *" ;;
+        weekly)  cron_expr="0 3 * * 0" ;;
+        hourly)  cron_expr="0 * * * *" ;;
+        *)
+            error "Unknown schedule: $schedule (use daily, weekly, or hourly)"
+            return 1
+            ;;
+    esac
+    
+    local script_path
+    script_path=$(readlink -f "$0")
+    local cron_line="${cron_expr} ${script_path} backup --quiet >> /var/log/bakaudit.log 2>&1"
+    local cleanup_line="0 4 * * 0 ${script_path} cleanup --quiet >> /var/log/bakaudit.log 2>&1"
+    
+    if $DRY_RUN; then
+        info "[DRY RUN] Would add to crontab:"
+        echo "  $cron_line"
+        echo "  $cleanup_line"
+        return 0
+    fi
+    
+    # Check if already scheduled
+    if crontab -l 2>/dev/null | grep -q "bakaudit"; then
+        warn "bakaudit is already in crontab. Replacing..."
+        crontab -l 2>/dev/null | grep -v "bakaudit" | crontab -
+    fi
+    
+    (crontab -l 2>/dev/null; echo "# bakaudit — automated database backups"; echo "$cron_line"; echo "$cleanup_line") | crontab -
+    
+    ok "Scheduled $schedule backups"
+    info "Backup: $cron_expr"
+    info "Cleanup: 0 4 * * 0 (weekly Sunday 4am)"
+    info "Logs: /var/log/bakaudit.log"
+}
+
+# ──────────────────────────────────────────
+# List: Show backup inventory
+# ──────────────────────────────────────────
+do_list() {
+    if [[ ! -d "$BACKUP_DIR" ]]; then
+        warn "No backup directory found at $BACKUP_DIR"
+        return 0
+    fi
+    
+    info "Backup inventory in $BACKUP_DIR"
+    echo ""
+    
+    local total_size=0
+    local total_count=0
+    local now
+    now=$(epoch_now)
+    
+    echo -e "  ${BOLD}File                                          Size      Age${NC}"
+    echo "  ─────────────────────────────────────────────────────────────────"
+    
+    while IFS= read -r -d '' file; do
+        local name
+        name=$(basename "$file")
+        local size
+        size=$(stat -c '%s' "$file" 2>/dev/null || echo "0")
+        local mtime
+        mtime=$(stat -c '%Y' "$file" 2>/dev/null || echo "0")
+        local age_hours=$(( (now - mtime) / 3600 ))
+        
+        total_size=$((total_size + size))
+        total_count=$((total_count + 1))
+        
+        local age_color
+        if (( age_hours > MAX_AGE_HOURS * 2 )); then
+            age_color="${RED}"
+        elif (( age_hours > MAX_AGE_HOURS )); then
+            age_color="${YELLOW}"
+        else
+            age_color="${GREEN}"
+        fi
+        
+        printf "  %-45s %8s  ${age_color}%s${NC}\n" "$name" "$(human_size "$size")" "$(human_duration $age_hours)"
+    done < <(find "$BACKUP_DIR" -type f \( -name "*.sql.gz" -o -name "*.rdb" -o -name "*.tar.gz" \) -print0 2>/dev/null | sort -z)
+    
+    if (( total_count == 0 )); then
+        echo -e "  ${DIM}(no backups found)${NC}"
+    fi
+    
+    echo ""
+    echo -e "  ${BOLD}Total: $total_count files, $(human_size $total_size)${NC}"
+    echo ""
+}
+
+# ──────────────────────────────────────────
+# Restore helper
+# ──────────────────────────────────────────
+do_restore() {
+    local backup_file="$1"
+    local target_container="${2:-}"
+    
+    if [[ ! -f "$backup_file" ]]; then
+        error "Backup file not found: $backup_file"
+        return 1
+    fi
+    
+    local ext="${backup_file##*.}"
+    local base
+    base=$(basename "$backup_file")
+    
+    # Determine type
+    if [[ "$backup_file" == *.sql.gz ]]; then
+        if [[ -z "$target_container" ]]; then
+            error "Specify target container: ${PROGRAM} restore <file> <container>"
+            return 1
+        fi
+        
+        warn "This will overwrite data in container: $target_container"
+        
+        if ! $FORCE; then
+            echo -n "  Are you sure? (y/N) "
+            read -r confirm
+            [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { info "Aborted."; return 0; }
+        fi
+        
+        if $DRY_RUN; then
+            info "[DRY RUN] Would restore: $backup_file → $target_container"
+            return 0
+        fi
+        
+        # Detect if it's postgres or mysql from container
+        local image
+        image=$(docker inspect "$target_container" --format '{{.Config.Image}}' 2>/dev/null || echo "")
+        
+        if [[ "$image" == *postgres* || "$image" == *pgvector* ]]; then
+            local pg_user
+            pg_user=$(docker exec "$target_container" bash -c 'echo $POSTGRES_USER' 2>/dev/null || echo "postgres")
+            
+            info "Restoring PostgreSQL backup..."
+            zcat "$backup_file" | docker exec -i "$target_container" psql -U "$pg_user" 2>&1
+            ok "Restore complete: $base → $target_container"
+        elif [[ "$image" == *mysql* || "$image" == *mariadb* ]]; then
+            local mysql_user
+            mysql_user=$(docker exec "$target_container" bash -c 'echo $MYSQL_USER' 2>/dev/null || echo "root")
+            local mysql_pass
+            mysql_pass=$(docker exec "$target_container" bash -c 'echo $MYSQL_ROOT_PASSWORD' 2>/dev/null || echo "")
+            
+            info "Restoring MySQL backup..."
+            zcat "$backup_file" | docker exec -i "$target_container" mysql -u"$mysql_user" -p"$mysql_pass" 2>&1
+            ok "Restore complete: $base → $target_container"
+        else
+            error "Cannot determine database type for container: $target_container"
+            return 1
+        fi
+    elif [[ "$backup_file" == *.rdb ]]; then
+        if [[ -z "$target_container" ]]; then
+            error "Specify target container: ${PROGRAM} restore <file> <container>"
+            return 1
+        fi
+        
+        warn "This will overwrite Redis data in: $target_container"
+        if ! $FORCE; then
+            echo -n "  Are you sure? (y/N) "
+            read -r confirm
+            [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { info "Aborted."; return 0; }
+        fi
+        
+        if $DRY_RUN; then
+            info "[DRY RUN] Would restore Redis: $backup_file → $target_container"
+            return 0
+        fi
+        
+        docker exec "$target_container" redis-cli SHUTDOWN NOSAVE 2>/dev/null || true
+        sleep 1
+        docker cp "$backup_file" "$target_container:/data/dump.rdb" 2>/dev/null
+        docker start "$target_container" 2>/dev/null
+        ok "Redis restore complete: $base → $target_container"
+    else
+        error "Unknown backup format: $ext"
+        return 1
+    fi
+}
+
+# ──────────────────────────────────────────
+# Help
+# ──────────────────────────────────────────
+show_help() {
+    cat <<EOF
+
+${BOLD}${PROGRAM}${NC} v${VERSION} — Backup Health Auditor
+
+${BOLD}USAGE${NC}
+  ${PROGRAM} [command] [options]
+
+${BOLD}COMMANDS${NC}
+  audit              Full backup health audit (default)
+  backup [target]    Backup databases (all or specific name)
+  list               List existing backups
+  volumes            Show Docker volume sizes
+  cleanup            Remove backups older than retention period
+  restore <file> <container>  Restore a backup to a container
+  schedule [freq]    Set up cron job (daily|weekly|hourly)
+  help               Show this help
+
+${BOLD}OPTIONS${NC}
+  -f, --format <fmt>    Output format: terminal, markdown, json
+  -d, --dir <path>      Backup directory (default: $BACKUP_DIR)
+  -a, --max-age <hours> Max acceptable backup age (default: ${MAX_AGE_HOURS}h)
+  -r, --retention <days> Backup retention period (default: ${RETENTION_DAYS}d)
+  -n, --dry-run         Show what would be done
+  --force               Skip confirmation prompts
+  -v, --verbose         Verbose output
+  -q, --quiet           Minimal output
+  -h, --help            Show this help
+
+${BOLD}ENVIRONMENT VARIABLES${NC}
+  BAKAUDIT_BACKUP_DIR   Backup directory (default: /home/devuser/backups)
+  BAKAUDIT_MAX_AGE      Max backup age in hours (default: 168)
+  BAKAUDIT_RETENTION    Retention period in days (default: 30)
+
+${BOLD}EXAMPLES${NC}
+  ${PROGRAM}                         # Full audit
+  ${PROGRAM} backup                  # Backup all databases
+  ${PROGRAM} backup coolify-db       # Backup specific container
+  ${PROGRAM} list                    # Show backup inventory
+  ${PROGRAM} volumes                 # Docker volume sizes
+  ${PROGRAM} cleanup --dry-run       # Preview cleanup
+  ${PROGRAM} schedule daily          # Set up daily 3am backups
+  ${PROGRAM} audit -f json           # JSON audit report
+  ${PROGRAM} restore file.sql.gz db  # Restore backup
+
+EOF
+}
+
+# ──────────────────────────────────────────
+# Main
+# ──────────────────────────────────────────
+main() {
+    local command="audit"
+    local positional=()
+    
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            audit|backup|list|volumes|cleanup|restore|schedule|help)
+                command="$1"; shift ;;
+            -f|--format)  FORMAT="$2"; shift 2 ;;
+            -d|--dir)     BACKUP_DIR="$2"; shift 2 ;;
+            -a|--max-age) MAX_AGE_HOURS="$2"; shift 2 ;;
+            -r|--retention) RETENTION_DAYS="$2"; shift 2 ;;
+            -n|--dry-run) DRY_RUN=true; shift ;;
+            --force)      FORCE=true; shift ;;
+            -v|--verbose) VERBOSE=true; shift ;;
+            -q|--quiet)   FORMAT="quiet"; shift ;;
+            -h|--help)    show_help; exit 0 ;;
+            -V|--version) echo "$PROGRAM $VERSION"; exit 0 ;;
+            *) positional+=("$1"); shift ;;
+        esac
+    done
+    
+    case "$command" in
+        audit)    do_audit ;;
+        backup)   do_backup "${positional[0]:-all}" ;;
+        list)     do_list ;;
+        volumes)  do_volumes ;;
+        cleanup)  do_cleanup ;;
+        restore)  do_restore "${positional[0]:-}" "${positional[1]:-}" ;;
+        schedule) do_schedule "${positional[0]:-daily}" ;;
+        help)     show_help ;;
+        *)        show_help; exit 1 ;;
+    esac
+}
+
+main "$@"
